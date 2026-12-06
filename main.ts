@@ -316,8 +316,20 @@ const opposite = (a, b) => b >= 0 && (a + 3) % 6 === b;
 // ------------------------------------------------------------------ search
 // Budgets are counted in search nodes, never in wall time, so a run is
 // reproducible: the same input always yields the same output bytes.
-const PER_CUBE_NODES = 2000000;
-const MAX_LEN = 24;
+//
+// The search is the classic nested form: for a total-length target, try
+// phase-1 depths in increasing order, and at each G1 node run phase 2 with
+// what is left of the target. The first solution found at the smallest
+// target is kept, then the target is lowered by one and the search runs
+// again while the node budget lasts, so a shorter solution replaces it
+// whenever one exists. Stopping at the first solution per target —
+// instead of exhausting the whole phase-1 tree to prove optimality —
+// is what keeps the search fast: proving that no solution exists at a
+// given depth costs far more nodes than finding one.
+const PER_CUBE_NODES = 1500000;
+const D1_MAX = 13;
+const FIRST_TARGET = 24;
+const MAX_TARGET = 26;
 const EARLY_STOP_LEN = 14;
 
 let nodes = 0;
@@ -326,11 +338,13 @@ let aborted = false;
 let stopSearch = false;
 let bestMoves = null;
 let bestLen = Infinity;
-let curLimit = MAX_LEN;
+let target = FIRST_TARGET;
+let d1Target = 0;
+let lower1 = 0;
 let d2Found = 0;
 let initCp, initCo, initEp, initEo;
-const path1 = new Array(MAX_LEN + 2).fill(0);
-const path2 = new Array(MAX_LEN + 2).fill(0);
+const path1 = new Array(MAX_TARGET + 2).fill(0);
+const path2 = new Array(MAX_TARGET + 2).fill(0);
 
 function dfs2(cp, ep, mp, depth, limit, lastFace) {
   nodes++;
@@ -354,40 +368,42 @@ function dfs2(cp, ep, mp, depth, limit, lastFace) {
   return false;
 }
 
-// At a phase-1 node already inside G1, find the shortest phase-2 finish.
-function tryPhase2(d1) {
+// At a phase-1 node already inside G1, find the shortest phase-2 finish
+// within the moves left of the target. Returns true when one is found.
+function tryPhase2(d1, limit2) {
   const cp = initCp.slice(), co = initCo.slice(), ep = initEp.slice(), eo = initEo.slice();
   for (let i = 0; i < d1; i++) applyMove(cp, co, ep, eo, MOVES[path1[i]]);
   const cpi = permToIndex(cp);
   const epi = permToIndex(ep.slice(0, 8));
   const mpi = permToIndex(ep.slice(8).map((e) => e - 8));
   const h = h2(cpi, epi, mpi);
-  const maxD2 = curLimit - d1;
-  for (let d2 = h; d2 <= maxD2; d2++) {
+  for (let d2 = h; d2 <= limit2; d2++) {
     d2Found = -1;
     if (dfs2(cpi, epi, mpi, 0, d2, -1)) {
       const total = d1 + d2Found;
       if (total < bestLen) {
         bestLen = total;
         bestMoves = path1.slice(0, d1).concat(path2.slice(0, d2Found));
-        curLimit = bestLen - 1;
         if (bestLen <= EARLY_STOP_LEN) stopSearch = true;
       }
-      return;
+      return true;
     }
-    if (aborted || stopSearch) return;
+    if (aborted || stopSearch) return false;
   }
+  return false;
 }
 
+// Phase-1 depth-first search to exactly d1Target moves. A G1 node reached
+// earlier than that belongs to an earlier phase-1 depth and is not retried.
 function dfs1(flip, twist, slice, depth, lastFace) {
   nodes++;
-  if (nodes > nodeCap) { aborted = true; return; }
-  if (stopSearch) return;
+  if (nodes > nodeCap) { aborted = true; return false; }
+  if (stopSearch) return false;
   if (flip === 0 && twist === 0 && slice === SLICE_SOLVED) {
-    tryPhase2(depth);
-    return;
+    if (depth === d1Target) return tryPhase2(depth, target - depth);
+    return false;
   }
-  if (depth >= curLimit) return;
+  if (depth >= d1Target) return false;
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === lastFace) continue;
@@ -395,36 +411,63 @@ function dfs1(flip, twist, slice, depth, lastFace) {
     const nf = flipMove[flip * 18 + m];
     const nt = twistMove[twist * 18 + m];
     const ns = sliceMove[slice * 18 + m];
-    if (depth + 1 + h1(nf, nt, ns) > curLimit) continue;
+    if (depth + 1 + h1(nf, nt, ns) > d1Target) continue;
     path1[depth] = m;
-    dfs1(nf, nt, ns, depth + 1, face);
-    if (aborted || stopSearch) return;
+    if (dfs1(nf, nt, ns, depth + 1, face)) return true;
+    if (aborted || stopSearch) return false;
   }
+  return false;
 }
+
+// Search for a solution of at most `t` moves. Returns 'found' when one is
+// recorded in bestMoves, 'proven-none' when the search exhausted every
+// phase-1 depth without one, or 'aborted' when the node budget ran out.
+function searchWithTarget(t) {
+  target = t;
+  for (let d1 = lower1; d1 <= D1_MAX && d1 <= t; d1++) {
+    d1Target = d1;
+    if (dfs1(initFlip, initTwist, initSlice, 0, -1)) return 'found';
+    if (aborted) return 'aborted';
+    if (stopSearch) return 'found';
+  }
+  return 'proven-none';
+}
+
+let initFlip, initTwist, initSlice;
 
 // Solve one cube. Returns the move list, or null when the node budget ran
 // out before any complete solution was found.
-function solveCube(cube, cap, maxLen) {
+function solveCube(cube, cap) {
   initCp = cube.cp;
   initCo = cube.co;
   initEp = cube.ep;
   initEo = cube.eo;
-  const f0 = flipOf(cube.eo);
-  const t0 = twistOf(cube.co);
-  const s0 = sliceOf(cube.ep);
-  const lower = h1(f0, t0, s0);
+  initFlip = flipOf(cube.eo);
+  initTwist = twistOf(cube.co);
+  initSlice = sliceOf(cube.ep);
+  lower1 = h1(initFlip, initTwist, initSlice);
   nodes = 0;
   nodeCap = cap;
   aborted = false;
   stopSearch = false;
   bestMoves = null;
   bestLen = Infinity;
-  for (let len = lower; len <= maxLen; len++) {
-    curLimit = Math.min(len, bestLen - 1);
-    if (curLimit < lower) break;
-    dfs1(f0, t0, s0, 0, -1);
-    if (bestMoves) return bestMoves;
-    if (aborted) break;
+  const status = searchWithTarget(FIRST_TARGET);
+  if (status === 'found') {
+    // Polish: keep lowering the target while the budget lasts. A pass
+    // that proves nothing shorter exists means the best is optimal for
+    // this two-phase search; a pass cut short by the budget keeps the
+    // best found so far.
+    while (bestLen > EARLY_STOP_LEN && nodes < nodeCap) {
+      const next = bestLen - 1;
+      if (next < lower1) break;
+      if (searchWithTarget(next) !== 'found') break;
+    }
+  } else if (status === 'proven-none') {
+    // No solution within the first target (all but unheard of): escalate.
+    for (let t = FIRST_TARGET + 1; t <= MAX_TARGET; t++) {
+      if (searchWithTarget(t) !== 'proven-none') break;
+    }
   }
   return bestMoves;
 }
@@ -433,7 +476,7 @@ function solveCube(cube, cap, maxLen) {
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 let totalNodes = 0;
-const GLOBAL_NODE_CAP = 20000000;
+const GLOBAL_NODE_CAP = 30000000;
 
 for (const id of readdirSync(INPUT).sort()) {
   let st;
@@ -445,12 +488,12 @@ for (const id of readdirSync(INPUT).sort()) {
   if (cube) {
     const room = GLOBAL_NODE_CAP - totalNodes;
     const cap = Math.max(200000, Math.min(PER_CUBE_NODES, room));
-    moves = solveCube(cube, cap, MAX_LEN);
+    moves = solveCube(cube, cap);
     totalNodes += nodes;
     if (!moves) {
-      // Emergency pass: a much larger budget, a longer cap. A cube that
-      // survives phase 1 + phase 2 search to depth 26 is all but unheard of.
-      moves = solveCube(cube, 8000000, 26);
+      // Emergency pass: a much larger budget. A cube that survives a
+      // two-phase search with 8M nodes is all but unheard of.
+      moves = solveCube(cube, 8000000);
       totalNodes += nodes;
     }
   }
